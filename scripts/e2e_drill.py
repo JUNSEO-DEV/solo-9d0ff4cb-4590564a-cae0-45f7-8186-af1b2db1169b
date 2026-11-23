@@ -195,6 +195,90 @@ def main():
     _, recovered = call("GET", "/api/blocks/20")
     check("关闭故障注入后写入恢复正常", ok_status2 == 200 and recovered["result"]["data"].startswith("RECOVERED-WRITE"))
 
+    # 5. 模拟断写：前 32 字节新、后 32 字节旧，返回断写错误并隔离
+    _, orig21 = call("GET", "/api/blocks/21")
+    orig21_data = orig21["result"]["data"]
+    hashes_before_torn = image_hashes()
+    tstatus, tbody = call(
+        "POST", "/api/blocks/21/write", {"payload": payload("TORN-E2E-DATA"), "torn": True}
+    )
+    check(
+        "断写返回 500 TornWriteError",
+        tstatus == 500 and tbody["type"] == "TornWriteError",
+        tbody.get("error", ""),
+    )
+    rstatus, rbody = call("GET", "/api/blocks/21")
+    check(
+        "断写后普通读取报隔离错误(423 QuarantineError)",
+        rstatus == 423 and rbody["type"] == "QuarantineError",
+        rbody.get("error", ""),
+    )
+    _, diag = call("GET", "/api/diagnostic/blocks/21")
+    ddata = diag["result"]["data"]
+    check(
+        "诊断读取可见完整块：前32字节为新数据、后32字节为旧值",
+        len(ddata) == BLOCK_SIZE
+        and ddata[:32] == payload("TORN-E2E-DATA")[:32]
+        and ddata[32:] == orig21_data[32:],
+        f"前缀={ddata[:16]!r}",
+    )
+    check(
+        "断写只改动当前挂载盘镜像（另一份哈希不变）",
+        sum(1 for k in hashes_before_torn if hashes_before_torn[k] != image_hashes()[k]) == 1,
+    )
+    _, qn = call("GET", "/api/quarantine")
+    check("隔离清单中包含目标块", any(q["block"] == 21 for q in qn["quarantine"]))
+
+    # 5b. 落盘故障不解除隔离，也不改块内容
+    _, keep_before = call("GET", "/api/diagnostic/blocks/21")
+    call("POST", "/api/fail-simulation", {"enabled": True})
+    fstatus2, fbody2 = call("POST", "/api/blocks/21/write", {"payload": payload("REPAIR-FAILED")})
+    check(
+        "隔离块上模拟落盘失败仍返回 500 且不落盘",
+        fstatus2 == 500 and fbody2["type"] == "SimulatedFlushError",
+    )
+    _, keep_after = call("GET", "/api/diagnostic/blocks/21")
+    rstatus2, _ = call("GET", "/api/blocks/21")
+    check(
+        "落盘失败后隔离仍在、块内容不变",
+        rstatus2 == 423 and keep_after["result"]["data"] == keep_before["result"]["data"],
+    )
+    call("POST", "/api/fail-simulation", {"enabled": False})
+
+    # 5c. 换盘不解除隔离；换回后整块写入修复并解除
+    _, st_now = call("GET", "/api/state")
+    cur = st_now["state"]["mounted"]["disk_id"]
+    other_now = next(d["disk_id"] for d in st_now["state"]["disks"] if d["disk_id"] != cur)
+    call("POST", "/api/slot/plug", {"disk_id": other_now})
+    call("POST", "/api/slot/plug", {"disk_id": cur})
+    rstatus3, _ = call("GET", "/api/blocks/21")
+    check("换盘再换回后隔离仍在（普通读仍 423）", rstatus3 == 423)
+    _, fix = call(
+        "POST", "/api/blocks/21/write",
+        {"payload": payload("TORN-REPAIRED-E2E"), "note": "整块修复"},
+    )
+    rstatus4, rbody4 = call("GET", "/api/blocks/21")
+    _, qn2 = call("GET", "/api/quarantine")
+    check(
+        "整块写入成功修复并解除隔离",
+        fix.get("result", {}).get("write", {}).get("status") == "done"
+        and rstatus4 == 200
+        and rbody4["result"]["data"].startswith("TORN-REPAIRED-E2E")
+        and not any(q["block"] == 21 for q in qn2["quarantine"]),
+    )
+
+    # 6. 重新播种清除隔离
+    call("POST", "/api/blocks/22/write", {"payload": payload("TORN-RESEED"), "torn": True})
+    _, qn3 = call("GET", "/api/quarantine")
+    check("断写后隔离清单非空", len(qn3["quarantine"]) > 0)
+    call("POST", "/api/reseed")
+    _, qn4 = call("GET", "/api/quarantine")
+    rstatus5, rbody5 = call("GET", "/api/blocks/22")
+    check(
+        "重新播种后隔离清空且块内容恢复",
+        qn4["quarantine"] == [] and rstatus5 == 200 and rbody5["result"]["data"].startswith("[disk-"),
+    )
+
     # 汇总
     total = len(results)
     passed = sum(1 for _, ok, _ in results if ok)

@@ -11,8 +11,10 @@ from .disk_manager import (
     BLOCK_SIZE,
     DiskError,
     DiskManager,
+    QuarantineError,
     SimulatedFlushError,
     StaleWriteError,
+    TornWriteError,
 )
 
 
@@ -28,6 +30,11 @@ def create_app(data_dir: str | None = None) -> Flask:
     @app.errorhandler(DiskError)
     def handle_disk_error(exc: DiskError):
         return err(exc, 409)
+
+    @app.errorhandler(QuarantineError)
+    def handle_quarantine_error(exc: QuarantineError):
+        # 423 Locked：块被隔离，普通读写需先整块修复
+        return err(exc, 423)
 
     @app.errorhandler(Exception)
     def handle_unexpected(exc: Exception):
@@ -72,6 +79,16 @@ def create_app(data_dir: str | None = None) -> Flask:
         result = manager.read_block(block)
         return jsonify({"ok": True, "result": result})
 
+    @app.get("/api/diagnostic/blocks/<int:block>")
+    def diagnostic_read(block: int):
+        """值班员诊断读取：绕过隔离标记，查看镜像中的完整块。"""
+        result = manager.diagnostic_read(block)
+        return jsonify({"ok": True, "result": result})
+
+    @app.get("/api/quarantine")
+    def quarantine():
+        return jsonify({"ok": True, "quarantine": manager.quarantine_snapshot()})
+
     def _extract_payload(raw: str) -> bytes:
         # 前端约定 latin-1 透传字节，再按定长块校验
         if raw is None:
@@ -92,10 +109,15 @@ def create_app(data_dir: str | None = None) -> Flask:
         payload = _extract_payload(body.get("payload", ""))
         delay = float(body.get("delay", 0) or 0)
         note = str(body.get("note", ""))
+        torn = bool(body.get("torn", False))
         try:
-            result = manager.write_block(block, payload, delay=delay, note=note)
+            result = manager.write_block(block, payload, delay=delay, note=note, torn=torn)
         except StaleWriteError as exc:
             return err(exc, 409)
+        except QuarantineError as exc:
+            return err(exc, 423)
+        except TornWriteError as exc:
+            return err(exc, 500)
         except SimulatedFlushError as exc:
             return err(exc, 500)
         return jsonify({"ok": True, "result": result, "state": manager.snapshot()})
@@ -106,6 +128,10 @@ def create_app(data_dir: str | None = None) -> Flask:
             result = manager.release_one(write_id)
         except StaleWriteError as exc:
             return err(exc, 409)
+        except QuarantineError as exc:
+            return err(exc, 423)
+        except TornWriteError as exc:
+            return err(exc, 500)
         except SimulatedFlushError as exc:
             return err(exc, 500)
         return jsonify({"ok": True, "result": result, "state": manager.snapshot()})

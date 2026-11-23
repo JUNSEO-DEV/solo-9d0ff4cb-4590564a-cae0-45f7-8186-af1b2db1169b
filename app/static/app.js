@@ -110,11 +110,43 @@ function render() {
     : "失败模拟当前关闭。";
   $("fail-hint").style.color = state.fail_simulation ? "#fb923c" : "#94a3b8";
 
+  // 隔离块
+  const qt = $("quarantine-tbody");
+  qt.innerHTML = "";
+  const quarantined = state.quarantine || [];
+  if (!quarantined.length) {
+    qt.innerHTML = '<tr><td colspan="4" class="hint">没有隔离块</td></tr>';
+  } else {
+    for (const q of quarantined) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${q.disk_name}</td>
+        <td>${q.block}</td>
+        <td>${q.mounted ? '<span class="pill done">是</span>' : '<span class="pill discarded">否</span>'}</td>
+        <td></td>`;
+      const td = tr.lastElementChild;
+      const diag = document.createElement("button");
+      diag.className = "btn btn-warn";
+      diag.textContent = "诊断读取";
+      diag.onclick = () => doDiagnostic(q.block, q.mounted);
+      td.appendChild(diag);
+      if (!q.mounted) {
+        const plug = document.createElement("button");
+        plug.className = "btn btn-primary";
+        plug.textContent = "挂载该盘";
+        plug.style.marginLeft = "6px";
+        plug.onclick = () => doPlug(q.disk_id);
+        td.appendChild(plug);
+      }
+      qt.appendChild(tr);
+    }
+  }
+
   // 排队队列
   const pt = $("pending-tbody");
   pt.innerHTML = "";
   if (!state.pending.length) {
-    pt.innerHTML = '<tr><td colspan="8" class="hint">队列为空</td></tr>';
+    pt.innerHTML = '<tr><td colspan="9" class="hint">队列为空</td></tr>';
   } else {
     for (const w of state.pending) {
       const tr = document.createElement("tr");
@@ -126,6 +158,7 @@ function render() {
         <td>${w.mount_generation}</td>
         <td><code>${preview}</code></td>
         <td>${w.delay}s</td>
+        <td>${w.torn ? '<span class="pill torn">断写</span>' : "—"}</td>
         <td><span class="pill ${w.status}">${w.status}</span></td>
         <td></td>`;
       const td = tr.lastElementChild;
@@ -149,6 +182,8 @@ function render() {
     .map((e) => {
       const stale = e.kind.includes("stale") ? "log-stale" :
         e.kind.includes("fail") ? "log-fail" :
+        e.kind.includes("torn") ? "log-torn" :
+        e.kind === "recover" ? "log-recover" :
         e.kind === "write" ? "log-write" : "";
       return `<div><span class="hint">${fmtTime(e.ts)}</span> <span class="log-kind ${stale}">[${e.kind}]</span> ${e.message}</div>`;
     })
@@ -179,24 +214,63 @@ async function doRead() {
     $("read-text").textContent = data.result.data;
     $("read-hex").textContent = bytesToHex(data.result.data);
     toast(`已读取 ${data.result.disk_name} 块 ${block}`, "success");
-  } catch (e) { toast(e.message, "error"); }
+  } catch (e) {
+    if (e.payload && e.payload.type === "QuarantineError") {
+      $("read-text").textContent = "（块已隔离，普通读取被拒绝）";
+      $("read-hex").textContent = "";
+      toast(`块 ${block} 已隔离：${e.message}`, "error", 7000);
+    } else {
+      toast(e.message, "error");
+    }
+  }
+  render();
+}
+
+async function doDiagnostic(block, mounted = true) {
+  if (!mounted) {
+    toast("该块所在盘当前未挂载，请先挂载该盘再诊断读取", "info");
+    return;
+  }
+  try {
+    const data = await api(`/api/diagnostic/blocks/${block}`, { method: "GET" });
+    const r = data.result;
+    $("block-num").value = block;
+    $("diag-text").textContent = r.data;
+    $("diag-hex").textContent = bytesToHex(r.data);
+    $("diag-status").textContent = r.quarantined
+      ? "该块处于隔离状态；诊断读取仅用于查看，不会解除隔离。请填入完整 64 字节后发起整块写入来修复。"
+      : "该块当前未隔离。";
+    $("diag-box").hidden = false;
+    toast(`诊断读取 ${r.disk_name} 块 ${block} 成功`, "success");
+  } catch (e) { toast(e.message, "error", 7000); }
+  render();
 }
 
 async function doWrite() {
   const block = Number($("block-num").value);
   const delay = Number($("write-delay").value) || 0;
+  const torn = $("write-torn").checked;
   const payload = toFixedPayload($("write-payload").value);
   try {
     const data = await api(`/api/blocks/${block}/write`, {
-      body: { payload, delay, note: "网页手动写入" },
+      body: { payload, delay, note: torn ? "网页手动断写" : "网页手动写入", torn },
     });
     if (data.result.queued) {
-      toast(`写入已排队（门处于暂停），代次 ${data.result.write.mount_generation}`, "info");
+      toast(
+        `写入已排队（门处于暂停）${torn ? "，断写" : ""}，代次 ${data.result.write.mount_generation}`,
+        "info",
+      );
     } else if (data.result.write.status === "done") {
-      toast("落盘成功", "success");
+      toast(torn ? "断写写入完成" : "落盘成功", "success");
+      if ($("diag-hex").textContent) $("diag-box").hidden = true;
     }
   } catch (e) {
-    toast(`写入未成功：${e.message}`, "error", 7000);
+    if (e.payload && e.payload.type === "TornWriteError") {
+      toast(`断写已发生：${e.message}`, "error", 9000);
+      try { await doDiagnostic(block); } catch (_) { /* 已在内部提示 */ }
+    } else {
+      toast(`写入未成功：${e.message}`, "error", 7000);
+    }
   }
   render();
 }
@@ -215,7 +289,12 @@ async function doReleaseAll() {
     const stale = data.result.results.filter((r) => r.status === "stale").length;
     const done = data.result.results.filter((r) => r.status === "done").length;
     const failed = data.result.results.filter((r) => r.status === "failed").length;
-    toast(`放行完成：成功 ${done}，失效 ${stale}，失败 ${failed}`, stale ? "error" : "success", 7000);
+    const torn = data.result.results.filter((r) => r.status === "torn").length;
+    toast(
+      `放行完成：成功 ${done}，失效 ${stale}，失败 ${failed}` + (torn ? `，断写 ${torn}` : ""),
+      stale || torn ? "error" : "success",
+      7000,
+    );
   } catch (e) { toast(e.message, "error"); }
   render();
 }
@@ -291,9 +370,20 @@ function bind() {
     render();
   };
   $("btn-read").onclick = doRead;
+  $("btn-diagnostic").onclick = () => {
+    const block = Number($("block-num").value);
+    const mounted = state && state.mounted;
+    if (!mounted) { toast("槽位未挂载盘，无法诊断读取", "error"); return; }
+    doDiagnostic(block, true);
+  };
   $("btn-write").onclick = doWrite;
   $("btn-release-all").onclick = doReleaseAll;
   $("btn-concurrent").onclick = doConcurrent;
+  $("write-torn").onchange = () => {
+    const torn = $("write-torn").checked;
+    $("btn-write").textContent = torn ? "发起断写" : "发起写入";
+    $("btn-write").className = torn ? "btn btn-danger" : "btn btn-primary";
+  };
   $("btn-reseed").onclick = async () => {
     if (!confirm("确定重新生成两份镜像？所有演练数据将恢复初始内容。")) return;
     try { await api("/api/reseed"); toast("已重新播种镜像并重置状态", "success"); }

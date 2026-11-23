@@ -119,3 +119,65 @@ def test_http_reseed(client):
     state = rv.get_json()["state"]
     assert state["gate_open"] is True
     assert "DIRTY" not in client.get("/api/blocks/0").get_json()["result"]["data"]
+
+
+# ------------------------------------------------------- 断写 / 隔离 / 诊断 / 修复
+def _payload_latin1(text):
+    return fixed(text).decode("latin-1")
+
+
+def test_http_torn_write_returns_500_and_quarantines(client):
+    rv = client.post("/api/blocks/0/write", json={"payload": _payload_latin1("TORN-HTTP"), "torn": True})
+    assert rv.status_code == 500
+    assert rv.get_json()["type"] == "TornWriteError"
+
+    # 普通读 423
+    rv = client.get("/api/blocks/0")
+    assert rv.status_code == 423
+    assert rv.get_json()["type"] == "QuarantineError"
+
+    # 诊断读取能看到完整块
+    rv = client.get("/api/diagnostic/blocks/0")
+    body = rv.get_json()
+    assert rv.status_code == 200
+    assert body["result"]["diagnostic"] is True
+    assert body["result"]["quarantined"] is True
+    assert len(body["result"]["data"]) == 64
+    assert body["result"]["data"].startswith("TORN-HTTP")
+
+    # 状态快照里有隔离项
+    state = client.get("/api/state").get_json()["state"]
+    assert any(q["block"] == 0 for q in state["quarantine"])
+    # 诊断读取不解除隔离
+    assert client.get("/api/blocks/0").status_code == 423
+
+
+def test_http_full_write_repairs_quarantined_block(client):
+    client.post("/api/blocks/1/write", json={"payload": _payload_latin1("TORN-FIX"), "torn": True})
+    assert client.get("/api/blocks/1").status_code == 423
+
+    rv = client.post("/api/blocks/1/write", json={"payload": _payload_latin1("REPAIRED"), "note": "整块修复"})
+    assert rv.status_code == 200
+    assert rv.get_json()["result"]["write"]["status"] == "done"
+    rv = client.get("/api/blocks/1")
+    assert rv.status_code == 200
+    assert rv.get_json()["result"]["data"].startswith("REPAIRED")
+
+
+def test_http_fail_simulation_keeps_quarantine(client):
+    client.post("/api/blocks/2/write", json={"payload": _payload_latin1("TORN-KEEP"), "torn": True})
+    before = client.get("/api/diagnostic/blocks/2").get_json()["result"]["data"]
+    client.post("/api/fail-simulation", json={"enabled": True})
+    rv = client.post("/api/blocks/2/write", json={"payload": _payload_latin1("WONT-LAND")})
+    assert rv.status_code == 500
+    assert rv.get_json()["type"] == "SimulatedFlushError"
+    assert client.get("/api/blocks/2").status_code == 423
+    assert client.get("/api/diagnostic/blocks/2").get_json()["result"]["data"] == before
+
+
+def test_http_reseed_clears_quarantine(client):
+    client.post("/api/blocks/3/write", json={"payload": _payload_latin1("TORN-RESEED"), "torn": True})
+    assert client.get("/api/blocks/3").status_code == 423
+    client.post("/api/reseed")
+    assert client.get("/api/blocks/3").status_code == 200
+    assert client.get("/api/state").get_json()["state"]["quarantine"] == []

@@ -94,6 +94,9 @@ textarea { width: 100%; resize: vertical; }
   line-height: 1.9;
   margin: 10px 0;
 }
+.readout.diag { border-color: #b45309; }
+label.check { font-size: 13px; }
+label.check input { width: auto; }
 code { font-family: ui-monospace, monospace; color: #fcd34d; word-break: break-all; }
 .hex { color: #6ee7b7; font-size: 12px; }
 .steps { margin: 0; padding-left: 20px; font-size: 13px; line-height: 2; color: #cbd5e1; }
@@ -138,5 +141,8 @@ code { font-family: ui-monospace, monospace; color: #fcd34d; word-break: break-a
 .pill.done { background: #15803d; }
 .pill.stale { background: #b91c1c; }
 .pill.failed { background: #9a3412; }
+.pill.torn { background: #7e22ce; }
 .pill.discarded { background: #475569; }
+.log-torn { color: #d8b4fe; }
+.log-recover { color: #fbbf24; }
 @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }

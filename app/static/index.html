@@ -53,15 +53,25 @@
             <input type="number" id="block-num" min="0" max="31" value="0" />
           </label>
           <button id="btn-read" class="btn">读取该块</button>
+          <button id="btn-diagnostic" class="btn btn-warn">诊断读取（值班员）</button>
         </div>
         <div class="readout">
           <div>文本视图: <code id="read-text">（未读取）</code></div>
           <div>十六进制: <code id="read-hex" class="hex"></code></div>
         </div>
+        <div class="readout diag" id="diag-box" hidden>
+          <div>诊断读取（绕过隔离）: <code id="diag-text"></code></div>
+          <div>十六进制: <code id="diag-hex" class="hex"></code></div>
+          <div id="diag-status" class="hint"></div>
+        </div>
         <h3>写入（定长，自动补齐/截断到块大小）</h3>
         <div class="form-row">
           <label>慢写延时(秒，落盘前睡眠，便于中途换盘)
             <input type="number" id="write-delay" min="0" step="0.5" value="0" />
+          </label>
+          <label class="check">
+            <input type="checkbox" id="write-torn" />
+            模拟断写（只把前 32 字节换新、后 32 字节留旧值，块将被隔离）
           </label>
         </div>
         <textarea id="write-payload" rows="3" maxlength="64"></textarea>
@@ -69,6 +79,7 @@
           <span id="payload-counter" class="hint">0 / 64 字节</span>
           <button id="btn-write" class="btn btn-primary">发起写入</button>
         </div>
+        <p class="hint">隔离块无法普通读取；用“诊断读取”查看镜像内容后，取消断写勾选、填入完整 64 字节再写入即可修复并解除隔离。</p>
       </section>
 
       <!-- 排队队列 -->
@@ -80,17 +91,33 @@
         </div>
         <table class="table">
           <thead>
-            <tr><th>ID</th><th>盘</th><th>块</th><th>代次</th><th>内容</th><th>延时</th><th>状态</th><th>操作</th></tr>
+            <tr><th>ID</th><th>盘</th><th>块</th><th>代次</th><th>内容</th><th>延时</th><th>断写</th><th>状态</th><th>操作</th></tr>
           </thead>
           <tbody id="pending-tbody">
-            <tr><td colspan="8" class="hint">队列为空</td></tr>
+            <tr><td colspan="9" class="hint">队列为空</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- 隔离块 -->
+      <section class="card wide">
+        <h2>⑤ 断写隔离块（值班员处理区）</h2>
+        <p class="hint">
+          断写后块被隔离：普通读取报错（HTTP 423），镜像内容仍可用“诊断读取”查看。
+          换盘或普通落盘失败都不会解除隔离；只有一次完整 64 字节写入成功落盘才会解除。
+          重新播种会清空隔离。
+        </p>
+        <table class="table">
+          <thead><tr><th>盘</th><th>块</th><th>当前挂载</th><th>操作</th></tr></thead>
+          <tbody id="quarantine-tbody">
+            <tr><td colspan="4" class="hint">没有隔离块</td></tr>
           </tbody>
         </table>
       </section>
 
       <!-- 并发测试 -->
       <section class="card wide">
-        <h2>⑤ 并发写入测试（同盘不同块，浏览器同时发出两个请求）</h2>
+        <h2>⑥ 并发写入测试（同盘不同块，浏览器同时发出两个请求）</h2>
         <div class="form-row">
           <label>块 A <input type="number" id="cc-block-a" min="0" max="31" value="3" /></label>
           <label>内容 A <input type="text" id="cc-payload-a" value="CONCURRENT-A" /></label>
@@ -103,19 +130,20 @@
 
       <!-- 演练步骤 -->
       <section class="card wide">
-        <h2>⑥ 推荐演练步骤（慢写换盘）</h2>
+        <h2>⑦ 推荐演练步骤（慢写换盘 / 断写隔离）</h2>
         <ol class="steps">
           <li>确认门为“放行”，对块 0 发起一个慢写（延时 5 秒），请求发出后立刻把门切到“暂停”并把盘从 A 换到 B。</li>
           <li>慢写请求返回时会报“写入失效”；对两份镜像做校验和比对，可确认没有任何一份被改动。</li>
           <li>暂停状态下对当前挂载盘写入若干块，观察写入进入排队队列；再把盘换回去，点“全部放行”，旧写入依旧失效。</li>
           <li>开启“模拟落盘失败”后发起写入，接口报 500，重新读取该块仍为原始完整内容。</li>
-          <li>用第⑤区对不同块并发写入，成功后分别读取，两处改动都应保留。</li>
+          <li>用第⑥区对不同块并发写入，成功后分别读取，两处改动都应保留。</li>
+          <li>勾选“模拟断写”后写入：接口报 500 断写错误；该块普通读取报错（423），第⑤区出现隔离项。用“诊断读取”查看镜像里的真实内容，再取消勾选、填满 64 字节发起整块写入，即可修复并解除隔离。</li>
         </ol>
       </section>
 
       <!-- 事件日志 -->
       <section class="card wide">
-        <h2>⑦ 事件日志</h2>
+        <h2>⑧ 事件日志</h2>
         <div id="event-log" class="event-log"></div>
       </section>
     </div>
